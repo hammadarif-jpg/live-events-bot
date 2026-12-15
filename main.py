@@ -1,6 +1,6 @@
 import os
 import requests
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
@@ -10,7 +10,6 @@ TICKETMASTER_API_KEY = (os.getenv("TICKETMASTER_API_KEY") or "").strip()
 SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
 SUPABASE_KEY = (os.getenv("SUPABASE_KEY") or "").strip()
 
-# High-resale & stadium/arena demand artists
 HOT_RESALE_ARTISTS = [
     "taylor swift", "drake", "coldplay", "oasis", "stray kids", "gracie abrams",
     "bruno mars", "the weeknd", "sabrina carpenter", "bad bunny", "morgan wallen",
@@ -35,7 +34,7 @@ HOT_PRESALE_KEYWORDS = [
 ]
 
 LOW_VALUE_ADDONS = [
-    "parking", "lounge access", "hospitality", "merch bundle",
+    "parking", "lounge access", "hospitality", "merch bundle", "vip",
     "soundcheck upgrade", "meet & greet upgrade", "hotel package"
 ]
 
@@ -47,29 +46,36 @@ def parse_iso(dt_str):
     except Exception:
         return None
 
-def extract_best_link(ev, presale_url):
-    """Returns direct presale/signup URL if available, else artist signup/homepage or event URL."""
+def extract_signup_link(ev, presale_url):
+    """Extracts direct presale signup link (Laylo/Seated/Artist Signup) if present."""
     if presale_url and presale_url.startswith("http"):
         return presale_url
 
     attractions = ev.get("_embedded", {}).get("attractions", [])
     if attractions:
         ext = attractions[0].get("externalLinks", {})
-        for key in ["homepage", "instagram", "twitter"]:
+        for key in ["homepage", "instagram", "twitter", "wiki"]:
             for item in ext.get(key, []):
                 u = item.get("url", "")
-                if "laylo.com" in u or "seated.com" in u:
+                if "laylo.com" in u or "seated.com" in u or "signup" in u or "presale" in u:
                     return u
+        # Fallback to artist official homepage for tour signup
+        hp = ext.get("homepage", [])
+        if hp and hp[0].get("url"):
+            return hp[0]["url"]
 
     return ev.get("url", "")
 
-def get_all_events_ranked():
+def get_todays_upcoming_drops():
     if not TICKETMASTER_API_KEY:
         print("Missing TICKETMASTER_API_KEY")
         return [], []
 
     now_utc = datetime.now(timezone.utc)
+    # Only look for presales/onsales starting strictly in the FUTURE (next 21 days)
+    future_limit = now_utc + timedelta(days=21)
     now_str = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
     hot_list = []
     general_list = []
     seen = set()
@@ -80,6 +86,7 @@ def get_all_events_ranked():
             "countryCode": country,
             "classificationName": "Music",
             "onsaleStartDateTime": now_str,
+            "sort": "onSaleStartDate,asc",
             "size": 200
         }
         try:
@@ -100,7 +107,8 @@ def get_all_events_ranked():
                 pub_start = parse_iso(sales.get("public", {}).get("startDateTime"))
                 presales = sales.get("presales", [])
 
-                active_presales = []
+                # STRICT FUTURE ONLY: presale start MUST be > now_utc and within 21 days
+                future_presales = []
                 for p in presales:
                     p_name = p.get("name", "Presale")
                     p_low = p_name.lower()
@@ -108,20 +116,18 @@ def get_all_events_ranked():
                         continue
 
                     ps = parse_iso(p.get("startDateTime"))
-                    pe = parse_iso(p.get("endDateTime"))
-                    if (ps and ps > now_utc) or (ps and pe and ps <= now_utc <= pe):
+                    if ps and now_utc < ps <= future_limit:
                         is_hot_ps = any(k in p_low for k in HOT_PRESALE_KEYWORDS)
-                        is_vip = "vip" in p_low
-                        active_presales.append((ps or now_utc, p_name, p.get("url") or "", is_hot_ps, is_vip))
+                        future_presales.append((ps, p_name, p.get("url") or "", is_hot_ps))
 
-                has_upcoming_pub = pub_start and pub_start > now_utc
-                if not active_presales and not has_upcoming_pub:
+                has_fresh_pub = pub_start and (now_utc < pub_start <= future_limit)
+                if not future_presales and not has_fresh_pub:
                     continue
 
                 seen.add(ev_id)
                 attractions = ev.get("_embedded", {}).get("attractions", [])
                 artist = attractions[0].get("name") if attractions else ev_name
-                artist_low = artist.lower()
+                artist_low = artist.lower().strip()
 
                 venues = ev.get("_embedded", {}).get("venues", [])
                 v = venues[0] if venues else {}
@@ -132,45 +138,44 @@ def get_all_events_ranked():
                 is_hot_artist = any(a in artist_low for a in HOT_RESALE_ARTISTS)
                 is_big_venue = any(w in venue_name.lower() for w in ["arena", "stadium", "center", "centre", "dome", "garden", "bowl", "amphitheatre"])
 
-                # Prioritize non-VIP hot presales first
-                active_presales.sort(key=lambda x: (x[4], not x[3], x[0]))
+                # Sort earliest upcoming presale first, prioritizing hot presales
+                future_presales.sort(key=lambda x: (not x[3], x[0]))
 
-                if active_presales:
-                    p_dt, p_name, p_url, is_hot_ps, is_vip = active_presales[0]
-                    when_str = "Presale (" + p_name + "): " + p_dt.strftime("%b %d, %H:%M UTC")
-                    final_link = extract_best_link(ev, p_url)
+                if future_presales:
+                    p_dt, p_name, p_url, is_hot_ps = future_presales[0]
+                    when_str = "Upcoming Presale (" + p_name + "): " + p_dt.strftime("%b %d, %Y %H:%M UTC")
+                    signup_link = extract_signup_link(ev, p_url)
+                    event_link = ev.get("url", signup_link)
                     is_presale = True
                 else:
-                    when_str = "Public Sale: " + pub_start.strftime("%b %d, %H:%M UTC")
-                    final_link = extract_best_link(ev, "")
+                    when_str = "Upcoming Public Sale: " + pub_start.strftime("%b %d, %Y %H:%M UTC")
+                    signup_link = extract_signup_link(ev, "")
+                    event_link = ev.get("url", signup_link)
                     is_presale = False
                     is_hot_ps = False
-                    is_vip = False
 
-                score = 50 + (20 if is_presale else 0) + (50 if is_hot_artist else 0) + (25 if is_hot_ps else 0) + (15 if is_big_venue else 0)
-                if is_vip:
-                    score -= 15
+                score = 50 + (25 if is_presale else 0) + (50 if is_hot_artist else 0) + (25 if is_hot_ps else 0) + (15 if is_big_venue else 0)
 
+                # Group by Artist + Country so 1 artist doesn't flood 10 cities
                 item_obj = {
-                    "id": "ev_" + artist_low + "_" + location.lower(),
+                    "id": "fresh_" + artist_low + "_" + country.lower() + "_" + (future_presales[0][0].strftime("%Y%m%d") if future_presales else pub_start.strftime("%Y%m%d")),
                     "artist": artist,
-                    "city": location + (" | " + venue_name[:30] if venue_name else ""),
+                    "city": location + (" | " + venue_name[:28] if venue_name else ""),
                     "when": when_str,
-                    "link": final_link,
+                    "signup_link": signup_link,
+                    "event_link": event_link,
                     "score": score
                 }
 
-                # Tier 1: Hot Resale Market (A-List Artist OR Major Arena/Stadium Presale)
-                if is_hot_artist or (is_hot_ps and is_big_venue and not is_vip):
+                if is_hot_artist or (is_hot_ps and is_big_venue):
                     hot_list.append(item_obj)
                 else:
-                    # Tier 2: Standard Upcoming Global Presales & Sales (Purana flow)
                     general_list.append(item_obj)
 
         except Exception as e:
             print("TM error:", country, e)
 
-    print("Collected -> Hot Resale:", len(hot_list), "| General Upcoming:", len(general_list))
+    print("Fresh Future Drops -> Hot Resale:", len(hot_list), "| General:", len(general_list))
     return hot_list, general_list
 
 def filter_new_ids(items):
@@ -198,7 +203,7 @@ def filter_new_ids(items):
             ins = requests.post(
                 SUPABASE_URL + "/rest/v1/seen_events",
                 headers=headers,
-                json={"event_id": ev_id, "artist": item["artist"][:150], "url": item["link"][:400]},
+                json={"event_id": ev_id, "artist": item["artist"][:150], "url": item["event_link"][:400]},
                 timeout=8
             )
             if ins.status_code in (200, 201, 204):
@@ -218,7 +223,10 @@ def post_to_discord(title, items, color=3066993):
     for i, it in enumerate(items[:10], 1):
         line1 = "**" + str(i) + ". " + it["artist"] + "** — `" + it["city"] + "`"
         line2 = "   " + it["when"]
-        line3 = "   [Open Signup / Event Link](" + it["link"] + ")"
+        if it["signup_link"] and it["signup_link"] != it["event_link"]:
+            line3 = "   [Signup / Artist Page](" + it["signup_link"] + ")  |  [Ticketmaster Event](" + it["event_link"] + ")"
+        else:
+            line3 = "   [Presale / Event Link](" + it["event_link"] + ")"
         lines.append(line1 + chr(10) + line2 + chr(10) + line3)
 
     payload = {
@@ -226,7 +234,7 @@ def post_to_discord(title, items, color=3066993):
             "title": title,
             "description": (chr(10) + chr(10)).join(lines),
             "color": color,
-            "footer": {"text": "24/7 Presale & Resale Radar - " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}
+            "footer": {"text": "Today's New Drops Radar - " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}
         }]
     }
     r = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=12)
@@ -241,25 +249,23 @@ def dedupe_and_rank(raw_list):
     return sorted(unique.values(), key=lambda x: x["score"], reverse=True)
 
 def run():
-    print("Running 2-Tier Global + Hot Resale Radar...")
-    hot_raw, gen_raw = get_all_events_ranked()
+    print("Running Today's Fresh Future Presale & Signup Radar...")
+    hot_raw, gen_raw = get_todays_upcoming_drops()
 
-    # 1. Tier 1: Hot Resale & High-Demand Signups (Red Card)
     hot_ranked = dedupe_and_rank(hot_raw)
     new_hot = filter_new_ids(hot_ranked)
-    print("Brand-new Hot Resale events:", len(new_hot))
+    print("New Hot Resale drops today:", len(new_hot))
     if new_hot:
-        post_to_discord("HOT RESALE MARKET: TOP PRESALES & SIGNUPS!", new_hot[:10], color=15158332)
+        post_to_discord("TODAY'S HOT RESALE & SIGNUP DROPS!", new_hot[:10], color=15158332)
 
-    # 2. Tier 2: General Global Presales & Public Onsales (Green Card - Purana Flow)
     gen_ranked = dedupe_and_rank(gen_raw)
     new_gen = filter_new_ids(gen_ranked)
-    print("Brand-new General events:", len(new_gen))
+    print("New General drops today:", len(new_gen))
     if new_gen:
-        post_to_discord("NEW GLOBAL PRESALES & ONSALES!", new_gen[:10], color=3066993)
+        post_to_discord("TODAY'S NEW GLOBAL PRESALES & ONSALES!", new_gen[:10], color=3066993)
 
     if not new_hot and not new_gen:
-        print("No brand-new events this hour - staying quiet.")
+        print("No brand-new upcoming drops this hour - staying quiet.")
 
 if __name__ == "__main__":
     run()
