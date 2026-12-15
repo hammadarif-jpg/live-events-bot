@@ -59,7 +59,6 @@ def extract_signup_link(ev, presale_url):
                 u = item.get("url", "")
                 if "laylo.com" in u or "seated.com" in u or "signup" in u or "presale" in u:
                     return u
-        # Fallback to artist official homepage for tour signup
         hp = ext.get("homepage", [])
         if hp and hp[0].get("url"):
             return hp[0]["url"]
@@ -72,8 +71,7 @@ def get_todays_upcoming_drops():
         return [], []
 
     now_utc = datetime.now(timezone.utc)
-    # Only look for presales/onsales starting strictly in the FUTURE (next 21 days)
-    future_limit = now_utc + timedelta(days=21)
+    future_limit = now_utc + timedelta(days=90)
     now_str = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     hot_list = []
@@ -86,15 +84,18 @@ def get_todays_upcoming_drops():
             "countryCode": country,
             "classificationName": "Music",
             "onsaleStartDateTime": now_str,
-            "sort": "onSaleStartDate,asc",
             "size": 200
         }
         try:
             r = requests.get("https://app.ticketmaster.com/discovery/v2/events.json", params=params, timeout=15)
             if r.status_code != 200:
+                print("TM status:", country, r.status_code)
                 continue
 
-            for ev in r.json().get("_embedded", {}).get("events", []):
+            events = r.json().get("_embedded", {}).get("events", [])
+            print(country, "raw events fetched:", len(events))
+
+            for ev in events:
                 ev_id = ev.get("id")
                 if not ev_id or ev_id in seen:
                     continue
@@ -107,7 +108,7 @@ def get_todays_upcoming_drops():
                 pub_start = parse_iso(sales.get("public", {}).get("startDateTime"))
                 presales = sales.get("presales", [])
 
-                # STRICT FUTURE ONLY: presale start MUST be > now_utc and within 21 days
+                # STRICT FUTURE ONLY: presale start MUST be > now_utc (zero past dates!)
                 future_presales = []
                 for p in presales:
                     p_name = p.get("name", "Presale")
@@ -138,7 +139,7 @@ def get_todays_upcoming_drops():
                 is_hot_artist = any(a in artist_low for a in HOT_RESALE_ARTISTS)
                 is_big_venue = any(w in venue_name.lower() for w in ["arena", "stadium", "center", "centre", "dome", "garden", "bowl", "amphitheatre"])
 
-                # Sort earliest upcoming presale first, prioritizing hot presales
+                # Earliest upcoming presale first, prioritizing hot presales
                 future_presales.sort(key=lambda x: (not x[3], x[0]))
 
                 if future_presales:
@@ -156,9 +157,9 @@ def get_todays_upcoming_drops():
 
                 score = 50 + (25 if is_presale else 0) + (50 if is_hot_artist else 0) + (25 if is_hot_ps else 0) + (15 if is_big_venue else 0)
 
-                # Group by Artist + Country so 1 artist doesn't flood 10 cities
+                date_tag = future_presales[0][0].strftime("%Y%m%d") if future_presales else pub_start.strftime("%Y%m%d")
                 item_obj = {
-                    "id": "fresh_" + artist_low + "_" + country.lower() + "_" + (future_presales[0][0].strftime("%Y%m%d") if future_presales else pub_start.strftime("%Y%m%d")),
+                    "id": "v2_" + artist_low + "_" + country.lower() + "_" + date_tag,
                     "artist": artist,
                     "city": location + (" | " + venue_name[:28] if venue_name else ""),
                     "when": when_str,
