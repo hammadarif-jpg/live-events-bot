@@ -1,6 +1,10 @@
 import os
+import re
+import hashlib
+import xml.etree.ElementTree as ET
 import requests
 from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
@@ -10,32 +14,24 @@ TICKETMASTER_API_KEY = (os.getenv("TICKETMASTER_API_KEY") or "").strip()
 SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
 SUPABASE_KEY = (os.getenv("SUPABASE_KEY") or "").strip()
 
-HOT_RESALE_ARTISTS = [
-    "taylor swift", "drake", "coldplay", "oasis", "stray kids", "gracie abrams",
-    "bruno mars", "the weeknd", "sabrina carpenter", "bad bunny", "morgan wallen",
-    "olivia rodrigo", "billie eilish", "kendrick lamar", "lady gaga", "post malone",
-    "ed sheeran", "beyonce", "beyoncé", "ariana grande", "travis scott", "dua lipa",
-    "tame impala", "eminem", "metallica", "zach bryan", "noah kahan", "charli xcx",
-    "chappell roan", "fred again", "adele", "sza", "tate mcrae", "tyler, the creator",
-    "playboi carti", "sleep token", "deftones", "linkin park", "blackpink", "bts",
-    "harry styles", "lana del rey", "cardi b", "nicki minaj", "justin bieber",
-    "shawn mendes", "twenty one pilots", "my chemical romance", "fall out boy",
-    "green day", "radiohead", "system of a down", "tool", "iron maiden", "ac/dc",
-    "rolling stones", "u2", "bruce springsteen", "elton john", "billy joel",
-    "luke combs", "chris stapleton", "jelly roll", "mitski", "laufey",
-    "conan gray", "benson boone", "teddy swims", "hozier", "p!nk", "pink",
-    "billy strings", "phoebe bridgers", "diljit dosanjh", "karan aujla"
+# Official tour announcement feeds that publish Seated, Laylo, Ticketmaster & Live Nation signup links on announcement day
+TOUR_NEWS_FEEDS = [
+    "https://consequence.net/category/tour-dates/feed/",
+    "https://www.brooklynvegan.com/category/tour-dates/feed/",
+    "https://www.stereogum.com/category/tour-dates/feed/",
+    "https://www.nme.com/news/music/feed"
 ]
 
-HOT_PRESALE_KEYWORDS = [
-    "artist presale", "verified fan", "fan club", "fanclub", "signup",
-    "register", "spotify", "amex", "american express", "citi", "chase",
-    "live nation", "ticketmaster presale", "album presale"
+SIGNUP_KEYWORDS = [
+    "presale", "pre-sale", "sign up", "signup", "register", "registration",
+    "fan club", "fanclub", "verified fan", "seated", "laylo", "artist presale",
+    "tickets go on sale", "announces tour", "world tour", "north american tour", "uk tour"
 ]
 
-LOW_VALUE_ADDONS = [
-    "parking", "lounge access", "hospitality", "merch bundle", "vip",
-    "soundcheck upgrade", "meet & greet upgrade", "hotel package"
+EXCLUDE_JUNK = [
+    "parking", "lounge access", "hospitality", "merch bundle", "vip upgrade",
+    "soundcheck upgrade", "meet & greet upgrade", "hotel package", "tribute",
+    "candlelight", "orchestra"
 ]
 
 def parse_iso(dt_str):
@@ -46,140 +42,206 @@ def parse_iso(dt_str):
     except Exception:
         return None
 
-def extract_signup_link(ev, presale_url):
-    """Extracts direct presale signup link (Laylo/Seated/Artist Signup) if present."""
-    if presale_url and presale_url.startswith("http"):
-        return presale_url
+def extract_url_from_text(text):
+    """Finds direct Seated, Laylo, Ticketmaster, or Live Nation signup URLs inside text/descriptions."""
+    if not text:
+        return ""
+    urls = re.findall(r'https?://[^\s\'"<>)\]]+', text)
+    priority_domains = ["seated.com", "laylo.com", "signup.", "presale", "livenation.com", "ticketmaster.com"]
+    for dom in priority_domains:
+        for u in urls:
+            if dom in u.lower():
+                return u.rstrip(".,;")
+    return urls[0].rstrip(".,;") if urls else ""
 
-    attractions = ev.get("_embedded", {}).get("attractions", [])
-    if attractions:
-        ext = attractions[0].get("externalLinks", {})
-        for key in ["homepage", "instagram", "twitter", "wiki"]:
-            for item in ext.get(key, []):
-                u = item.get("url", "")
-                if "laylo.com" in u or "seated.com" in u or "signup" in u or "presale" in u:
-                    return u
-        hp = ext.get("homepage", [])
-        if hp and hp[0].get("url"):
-            return hp[0]["url"]
-
-    return ev.get("url", "")
-
-def get_todays_upcoming_drops():
+def get_pre_onsale_ticketmaster_livenation():
+    """Finds newly listed Ticketmaster & Live Nation tours BEFORE any presale or public sale has opened."""
     if not TICKETMASTER_API_KEY:
         print("Missing TICKETMASTER_API_KEY")
-        return [], []
+        return []
 
     now_utc = datetime.now(timezone.utc)
-    future_limit = now_utc + timedelta(days=90)
-    now_str = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Only look for events happening in the future where sales haven't opened yet
+    event_start_min = (now_utc + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    max_presale_window = now_utc + timedelta(days=30)
 
-    hot_list = []
-    general_list = []
-    seen = set()
+    results = []
+    seen_tours = set()
 
-    for country in ["US", "GB", "CA", "AU", "DE"]:
+    for country in ["US", "GB", "CA", "AU"]:
         params = {
             "apikey": TICKETMASTER_API_KEY,
             "countryCode": country,
             "classificationName": "Music",
-            "onsaleStartDateTime": now_str,
+            "startDateTime": event_start_min,
+            "sort": "date,asc",
             "size": 200
         }
         try:
             r = requests.get("https://app.ticketmaster.com/discovery/v2/events.json", params=params, timeout=15)
             if r.status_code != 200:
-                print("TM status:", country, r.status_code)
                 continue
 
-            events = r.json().get("_embedded", {}).get("events", [])
-            print(country, "raw events fetched:", len(events))
-
-            for ev in events:
-                ev_id = ev.get("id")
-                if not ev_id or ev_id in seen:
-                    continue
-
+            for ev in r.json().get("_embedded", {}).get("events", []):
                 ev_name = ev.get("name", "")
-                if any(bad in ev_name.lower() for bad in LOW_VALUE_ADDONS):
+                if any(bad in ev_name.lower() for bad in EXCLUDE_JUNK):
                     continue
 
                 sales = ev.get("sales", {})
                 pub_start = parse_iso(sales.get("public", {}).get("startDateTime"))
                 presales = sales.get("presales", [])
 
-                # STRICT FUTURE ONLY: presale start MUST be > now_utc (zero past dates!)
-                future_presales = []
-                for p in presales:
-                    p_name = p.get("name", "Presale")
-                    p_low = p_name.lower()
-                    if any(bad in p_low for bad in LOW_VALUE_ADDONS):
-                        continue
-
-                    ps = parse_iso(p.get("startDateTime"))
-                    if ps and now_utc < ps <= future_limit:
-                        is_hot_ps = any(k in p_low for k in HOT_PRESALE_KEYWORDS)
-                        future_presales.append((ps, p_name, p.get("url") or "", is_hot_ps))
-
-                has_fresh_pub = pub_start and (now_utc < pub_start <= future_limit)
-                if not future_presales and not has_fresh_pub:
+                # RULE 1: Reject if public sale has ALREADY started or is missing
+                if not pub_start or pub_start <= now_utc:
                     continue
 
-                seen.add(ev_id)
+                # RULE 2: Reject if ANY presale has ALREADY started (we only want pre-onsale registration windows)
+                if any(parse_iso(p.get("startDateTime")) and parse_iso(p.get("startDateTime")) <= now_utc for p in presales):
+                    continue
+
+                # Find upcoming presales within next 30 days
+                upcoming_presales = []
+                for p in presales:
+                    p_name = p.get("name", "Presale")
+                    if any(bad in p_name.lower() for bad in EXCLUDE_JUNK):
+                        continue
+                    ps = parse_iso(p.get("startDateTime"))
+                    if ps and now_utc < ps <= max_presale_window:
+                        direct_u = p.get("url") or extract_url_from_text(p.get("description", ""))
+                        upcoming_presales.append((ps, p_name, direct_u))
+
+                if not upcoming_presales and pub_start > max_presale_window:
+                    continue
+
                 attractions = ev.get("_embedded", {}).get("attractions", [])
                 artist = attractions[0].get("name") if attractions else ev_name
-                artist_low = artist.lower().strip()
+                artist_key = artist.lower().strip() + "_" + country.lower()
+                if artist_key in seen_tours:
+                    continue
+                seen_tours.add(artist_key)
+
+                # Check artist external links for Seated / Laylo / Fan Club signup pages
+                artist_signup_url = ""
+                if attractions:
+                    ext = attractions[0].get("externalLinks", {})
+                    for k in ["homepage", "instagram", "twitter"]:
+                        for item in ext.get(k, []):
+                            u = item.get("url", "")
+                            if any(d in u.lower() for d in ["seated.com", "laylo.com", "signup", "register", "fanclub"]):
+                                artist_signup_url = u
+                                break
+                        if artist_signup_url:
+                            break
 
                 venues = ev.get("_embedded", {}).get("venues", [])
                 v = venues[0] if venues else {}
+                city = (v.get("city", {}).get("name", "") + ", " + country).strip(", ")
                 venue_name = v.get("name", "")
-                city_name = v.get("city", {}).get("name", "")
-                location = (city_name + ", " + country).strip(", ")
 
-                is_hot_artist = any(a in artist_low for a in HOT_RESALE_ARTISTS)
-                is_big_venue = any(w in venue_name.lower() for w in ["arena", "stadium", "center", "centre", "dome", "garden", "bowl", "amphitheatre"])
-
-                # Earliest upcoming presale first, prioritizing hot presales
-                future_presales.sort(key=lambda x: (not x[3], x[0]))
-
-                if future_presales:
-                    p_dt, p_name, p_url, is_hot_ps = future_presales[0]
-                    when_str = "Upcoming Presale (" + p_name + "): " + p_dt.strftime("%b %d, %Y %H:%M UTC")
-                    signup_link = extract_signup_link(ev, p_url)
-                    event_link = ev.get("url", signup_link)
-                    is_presale = True
+                upcoming_presales.sort(key=lambda x: x[0])
+                if upcoming_presales:
+                    ps_dt, ps_name, ps_url = upcoming_presales[0]
+                    reg_link = ps_url or artist_signup_url or ev.get("url", "")
+                    timing = "Registration Open Now | Presale (" + ps_name + ") Starts: " + ps_dt.strftime("%b %d, %H:%M UTC")
+                    source_tag = "Ticketmaster / Live Nation Presale"
                 else:
-                    when_str = "Upcoming Public Sale: " + pub_start.strftime("%b %d, %Y %H:%M UTC")
-                    signup_link = extract_signup_link(ev, "")
-                    event_link = ev.get("url", signup_link)
-                    is_presale = False
-                    is_hot_ps = False
+                    reg_link = artist_signup_url or ev.get("url", "")
+                    timing = "Pre-Onsale Window | Public Sale Starts: " + pub_start.strftime("%b %d, %H:%M UTC")
+                    source_tag = "Ticketmaster / Live Nation Upcoming"
 
-                score = 50 + (25 if is_presale else 0) + (50 if is_hot_artist else 0) + (25 if is_hot_ps else 0) + (15 if is_big_venue else 0)
+                if not reg_link:
+                    continue
 
-                date_tag = future_presales[0][0].strftime("%Y%m%d") if future_presales else pub_start.strftime("%Y%m%d")
-                item_obj = {
-                    "id": "v2_" + artist_low + "_" + country.lower() + "_" + date_tag,
+                date_id = (upcoming_presales[0][0] if upcoming_presales else pub_start).strftime("%Y%m%d")
+                results.append({
+                    "id": "pre_" + hashlib.sha256((artist_key + "_" + date_id).encode()).hexdigest()[:16],
                     "artist": artist,
-                    "city": location + (" | " + venue_name[:28] if venue_name else ""),
-                    "when": when_str,
-                    "signup_link": signup_link,
-                    "event_link": event_link,
-                    "score": score
-                }
-
-                if is_hot_artist or (is_hot_ps and is_big_venue):
-                    hot_list.append(item_obj)
-                else:
-                    general_list.append(item_obj)
-
+                    "platform": source_tag,
+                    "location": city + (" | " + venue_name[:28] if venue_name else ""),
+                    "timing": timing,
+                    "signup_url": reg_link,
+                    "event_url": ev.get("url", reg_link)
+                })
         except Exception as e:
-            print("TM error:", country, e)
+            print("TM/LN fetch error:", country, e)
 
-    print("Fresh Future Drops -> Hot Resale:", len(hot_list), "| General:", len(general_list))
-    return hot_list, general_list
+    print("Pre-onsale TM/LN opportunities found:", len(results))
+    return results
 
-def filter_new_ids(items):
+def get_newly_announced_tour_signups():
+    """Scans tour announcement feeds from the last 48h to catch Seated, Laylo & Fan-Club signups on announcement day."""
+    now_utc = datetime.now(timezone.utc)
+    cutoff = now_utc - timedelta(hours=48)
+    results = []
+    seen_links = set()
+
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; TourSignupRadar/1.0)"}
+
+    for feed_url in TOUR_NEWS_FEEDS:
+        try:
+            r = requests.get(feed_url, headers=headers, timeout=12)
+            if r.status_code != 200:
+                continue
+
+            root = ET.fromstring(r.content)
+            for item in root.findall(".//item"):
+                title = (item.findtext("title") or "").strip()
+                pub_raw = (item.findtext("pubDate") or "").strip()
+                desc = (item.findtext("description") or "") + " " + (item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or "")
+                article_link = (item.findtext("link") or "").strip()
+
+                if not title or not pub_raw:
+                    continue
+
+                try:
+                    pub_dt = parsedate_to_datetime(pub_raw)
+                    if pub_dt.tzinfo is None:
+                        pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                except Exception:
+                    continue
+
+                # Only tours announced in the last 48 hours
+                if pub_dt < cutoff:
+                    continue
+
+                combined_low = (title + " " + desc).lower()
+                if not any(k in combined_low for k in SIGNUP_KEYWORDS):
+                    continue
+
+                # Extract direct Seated, Laylo, Ticketmaster, or Live Nation registration URL from the announcement
+                direct_signup = extract_url_from_text(desc)
+                final_url = direct_signup if direct_signup else article_link
+                if not final_url or final_url in seen_links:
+                    continue
+                seen_links.add(final_url)
+
+                platform = "Official Tour Announcement"
+                if "seated.com" in final_url.lower():
+                    platform = "Seated Registration"
+                elif "laylo.com" in final_url.lower():
+                    platform = "Laylo RSVP Signup"
+                elif "ticketmaster.com" in final_url.lower():
+                    platform = "Ticketmaster Presale Signup"
+                elif "livenation.com" in final_url.lower():
+                    platform = "Live Nation Presale Signup"
+
+                uid = hashlib.sha256(final_url.encode()).hexdigest()[:16]
+                results.append({
+                    "id": "ann_" + uid,
+                    "artist": title[:95],
+                    "platform": platform,
+                    "location": "Newly Announced Tour",
+                    "timing": "Announced: " + pub_dt.strftime("%b %d, %H:%M UTC") + " (Register Before Onsale)",
+                    "signup_url": final_url,
+                    "event_url": article_link
+                })
+        except Exception as e:
+            print("Feed error:", feed_url, e)
+
+    print("Newly announced tour signups found:", len(results))
+    return results
+
+def filter_unseen(items):
     if not SUPABASE_URL or not SUPABASE_KEY:
         return items[:10]
 
@@ -189,9 +251,9 @@ def filter_new_ids(items):
         "Content-Type": "application/json",
         "Prefer": "resolution=ignore-duplicates"
     }
-    new_items = []
-    for item in items:
-        ev_id = item["id"]
+    fresh = []
+    for it in items:
+        ev_id = it["id"]
         try:
             check = requests.get(
                 SUPABASE_URL + "/rest/v1/seen_events?event_id=eq." + requests.utils.quote(ev_id) + "&select=event_id",
@@ -201,72 +263,63 @@ def filter_new_ids(items):
             if check.status_code == 200 and len(check.json()) > 0:
                 continue
 
-            ins = requests.post(
+            requests.post(
                 SUPABASE_URL + "/rest/v1/seen_events",
                 headers=headers,
-                json={"event_id": ev_id, "artist": item["artist"][:150], "url": item["event_link"][:400]},
+                json={"event_id": ev_id, "artist": it["artist"][:150], "url": it["signup_url"][:400]},
                 timeout=8
             )
-            if ins.status_code in (200, 201, 204):
-                new_items.append(item)
-            else:
-                new_items.append(item)
+            fresh.append(it)
         except Exception as e:
             print("Supabase error:", e)
-            new_items.append(item)
+            fresh.append(it)
 
-    return new_items
+    return fresh
 
-def post_to_discord(title, items, color=3066993):
+def send_discord_alert(title, items, color):
     if not DISCORD_WEBHOOK_URL or not items:
         return
     lines = []
-    for i, it in enumerate(items[:10], 1):
-        line1 = "**" + str(i) + ". " + it["artist"] + "** — `" + it["city"] + "`"
-        line2 = "   " + it["when"]
-        if it["signup_link"] and it["signup_link"] != it["event_link"]:
-            line3 = "   [Signup / Artist Page](" + it["signup_link"] + ")  |  [Ticketmaster Event](" + it["event_link"] + ")"
+    for idx, it in enumerate(items[:10], 1):
+        l1 = "**" + str(idx) + ". " + it["artist"] + "**"
+        l2 = "   Platform: `" + it["platform"] + "` | `" + it["location"] + "`"
+        l3 = "   " + it["timing"]
+        if it["signup_url"] != it["event_url"] and it["event_url"]:
+            l4 = "   [Direct Signup / Registration Link](" + it["signup_url"] + ")  |  [Source / Event Details](" + it["event_url"] + ")"
         else:
-            line3 = "   [Presale / Event Link](" + it["event_link"] + ")"
-        lines.append(line1 + chr(10) + line2 + chr(10) + line3)
+            l4 = "   [Direct Signup / Registration Link](" + it["signup_url"] + ")"
+        lines.append(l1 + chr(10) + l2 + chr(10) + l3 + chr(10) + l4)
 
     payload = {
         "embeds": [{
             "title": title,
             "description": (chr(10) + chr(10)).join(lines),
             "color": color,
-            "footer": {"text": "Today's New Drops Radar - " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}
+            "footer": {"text": "Pre-Onsale Tour & Signup Radar - " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}
         }]
     }
     r = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=12)
-    print("Discord status:", title, r.status_code)
-
-def dedupe_and_rank(raw_list):
-    unique = {}
-    for it in raw_list:
-        k = it["id"]
-        if k not in unique or it["score"] > unique[k]["score"]:
-            unique[k] = it
-    return sorted(unique.values(), key=lambda x: x["score"], reverse=True)
+    print("Discord post status:", title, r.status_code)
 
 def run():
-    print("Running Today's Fresh Future Presale & Signup Radar...")
-    hot_raw, gen_raw = get_todays_upcoming_drops()
+    print("Scanning for newly announced tours & pre-onsale registration windows...")
 
-    hot_ranked = dedupe_and_rank(hot_raw)
-    new_hot = filter_new_ids(hot_ranked)
-    print("New Hot Resale drops today:", len(new_hot))
-    if new_hot:
-        post_to_discord("TODAY'S HOT RESALE & SIGNUP DROPS!", new_hot[:10], color=15158332)
+    # 1. Newly Announced Tours (Seated, Laylo, Fan Club & Official Announcements)
+    announced = get_newly_announced_tour_signups()
+    new_announced = filter_unseen(announced)
+    print("New tour announcements to post:", len(new_announced))
+    if new_announced:
+        send_discord_alert("NEWLY ANNOUNCED TOURS: SIGNUP & REGISTRATION OPEN!", new_announced, color=10181046)
 
-    gen_ranked = dedupe_and_rank(gen_raw)
-    new_gen = filter_new_ids(gen_ranked)
-    print("New General drops today:", len(new_gen))
-    if new_gen:
-        post_to_discord("TODAY'S NEW GLOBAL PRESALES & ONSALES!", new_gen[:10], color=3066993)
+    # 2. Ticketmaster & Live Nation Pre-Onsale Windows (Before tickets go on sale)
+    pre_onsale = get_pre_onsale_ticketmaster_livenation()
+    new_pre_onsale = filter_unseen(pre_onsale)
+    print("New pre-onsale TM/LN signups to post:", len(new_pre_onsale))
+    if new_pre_onsale:
+        send_discord_alert("UPCOMING PRESALE SIGNUPS (BEFORE ONSALE)!", new_pre_onsale, color=3066993)
 
-    if not new_hot and not new_gen:
-        print("No brand-new upcoming drops this hour - staying quiet.")
+    if not new_announced and not new_pre_onsale:
+        print("No new pre-onsale signup opportunities found this hour.")
 
 if __name__ == "__main__":
     run()
