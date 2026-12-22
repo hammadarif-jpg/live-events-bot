@@ -47,11 +47,15 @@ def is_valid_signup_url(url):
 def extract_signup_urls(text):
     if not text:
         return []
-    found = re.findall(r'https?://[^\s\'"<>)\]]+', text)
-    return [u.rstrip(".,;)") for u in found if is_valid_signup_url(u)]
+    found = re.findall(r"https?://[^\s<>]+", text)
+    cleaned = []
+    for u in found:
+        u = u.strip(".,;)('\"")
+        if is_valid_signup_url(u):
+            cleaned.append(u)
+    return cleaned
 
 def scan_reddit_social_drops():
-    """Fetches fresh presale/signup links posted on major music subreddits (mirrors X/IG/TikTok/FB drops)."""
     subreddits = ["Concerts", "popheads", "indieheads", "hiphopheads", "Music"]
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=48)).timestamp()
     results = []
@@ -69,68 +73,4 @@ def scan_reddit_social_drops():
                     continue
                 title = (post.get("title") or "").strip()
                 body = (post.get("selftext") or "") + " " + (post.get("url") or "")
-                if not any(k in (title + " " + body).lower() for k in ["presale", "pre-sale", "signup", "sign up", "register", "laylo", "seated", "rsvp"]):
-                    continue
-                for link in extract_signup_urls(body):
-                    clean = link.split("?")[0].rstrip("/")
-                    if clean in seen:
-                        continue
-                    seen.add(clean)
-                    results.append({"name": title[:95], "link": clean})
-        except Exception:
-            continue
-    return results
-
-def scan_serper_social_and_web():
-    """Searches public X, Instagram, Facebook, TikTok, Reddit, Laylo, and Seated (free-tier compatible)."""
-    if not SERPER_API_KEY:
-        return []
-    queries = [
-        "laylo.com/m/ presale tour 2026 2027",
-        "signup.seated.com presale tour 2026 2027",
-        "instagram laylo presale signup tour 2026 2027",
-        "twitter OR x.com seated presale signup 2026 2027",
-        "tiktok presale signup laylo seated 2026 2027",
-        "facebook presale registration tour 2026 2027",
-        "reddit presale signup laylo seated 2026 2027",
-    ]
-    results = []
-    seen = set()
-
-    for q in queries:
-        try:
-            r = requests.post(
-                "https://google.serper.dev/search",
-                headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
-                json={"q": q, "num": 20},
-                timeout=12
-            )
-            if r.status_code != 200:
-                continue
-            for item in r.json().get("organic", []):
-                title = (item.get("title") or "").strip()
-                link = (item.get("link") or "").split("?")[0].rstrip("/")
-                snippet = item.get("snippet") or ""
-
-                # Check the result URL first, then any embedded signup URL in the snippet
-                candidates = []
-                if is_valid_signup_url(link):
-                    candidates.append(link)
-                candidates.extend(extract_signup_urls(snippet))
-
-                for c in candidates:
-                    clean = c.split("?")[0].rstrip("/")
-                    if clean in seen:
-                        continue
-                    seen.add(clean)
-                    results.append({"name": title[:95] if title else clean.split("/")[-1], "link": clean})
-        except Exception:
-            continue
-    return results
-
-def scan_tour_announcement_feeds():
-    """Extracts direct Seated/Laylo/Registration links from tour announcement RSS feeds (last 48h)."""
-    feeds = [
-        "https://consequence.net/category/tour-dates/feed/",
-        "https://www.brooklynvegan.com/category/tour-dates/feed/",
-        "
+                low_text = (title + "
