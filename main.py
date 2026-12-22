@@ -15,7 +15,7 @@ SERPER_API_KEY = (os.getenv("SERPER_API_KEY") or "").strip()
 SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
 SUPABASE_KEY = (os.getenv("SUPABASE_KEY") or "").strip()
 
-UA = {"User-Agent": "Mozilla/5.0 (compatible; PresaleSignupBot/2.0)"}
+UA = {"User-Agent": "Mozilla/5.0 (compatible; PresaleSignupBot/3.0)"}
 
 SIGNUP_DOMAINS = [
     "laylo.com", "signup.seated.com", "app.seated.com", "seated.com",
@@ -27,6 +27,9 @@ EXCLUDE_PATHS = [
     "https://laylo.com", "https://www.laylo.com", "https://laylo.com/events",
     "https://signup.seated.com", "https://www.seated.com", "https://app.seated.com"
 ]
+
+SPACE = chr(32)
+NL = chr(10)
 
 def parse_iso(dt_str):
     if not dt_str:
@@ -72,5 +75,11 @@ def scan_reddit_social_drops():
                 if post.get("created_utc", 0) < cutoff:
                     continue
                 title = (post.get("title") or "").strip()
-                body = (post.get("selftext") or "") + " " + (post.get("url") or "")
-                low_text = (title + "
+                body = SPACE.join([(post.get("selftext") or ""), (post.get("url") or "")])
+                low_text = SPACE.join([title, body]).lower()
+                if not any(k in low_text for k in ["presale", "pre-sale", "signup", "sign up", "register", "laylo", "seated", "rsvp"]):
+                    continue
+                for link in extract_signup_urls(body):
+                    clean = link.split("?")[0].rstrip("/")
+                    if clean in seen:
+                        continue
